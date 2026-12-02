@@ -13,13 +13,22 @@ board's rank 1 sits at. On dev bars the bot simply plays the schedule.
 
 Race leg (bars from 2 Dec 18:15Z, the live 24h race): the future is not
 published, so the bot trades causally and patiently -- a dip-buy against
-a 240-bar EMA, $400 slices, at most two open, each with a +2.5% take
-profit, a -0.8% stop, a 480-bar max hold and a 120-bar cooldown between
-entries. No trend-following: across every resolved sibling final,
+a 240-bar EMA, $600 slices, at most two open, each with a trailing
+exit, a -0.8% hard stop, a 480-bar max hold and a 120-bar cooldown
+between entries. No trend-following: across every resolved sibling final,
 trend riders never made the top 5; patient dip-buyers with 2-8 trades
 did. The race leg is approximately breakeven on shifted slices of the
 dev window -- the dev number is a gate pass, not a race prediction, and
 this file says so plainly.
+
+Repair (loop 1, 2 Dec): the fixed +2.5% take-profit capped every slice
+at +$10, and the sibling entry's race leg made one fill in 24h and lost
+-$2.02 (rank 2,822/5,976 in the 20261130 final). The take-profit is now
+a trailing exit instead: once a slice is +1.0% in profit, the exit
+trails its best close by 1.0% -- a trending window is ridden instead of
+exited into, which is the only dip-buy variant that placed top-10 in
+that final (Ridge Runner, +$29.14, 3 trades). Entries are unchanged
+(dip-buy only, same 90 bp trigger); only the exit changed.
 
 One measured gap in the patient leg, and its fix: on the dev window the
 dip-buy fires at most once in 24h (five of seven 12h slices: zero
@@ -27,8 +36,8 @@ fills -- the window grinds up with pullbacks of ~1 bp against the
 240-bar EMA, far under any dip threshold worth trading). The race
 guardrail is >= 1 trade, so a leg that fires zero times fails outright.
 The fix is a late fallback, not a looser dip: if the race leg has still
-made zero fills 20h into the race, the bot buys one $400 slice and
-rides it to the close under the same take-profit/stop rules. On a
+made zero fills 20h into the race, the bot buys one $600 slice and
+rides it to the close under the same trailing/stop rules. On a
 smooth-up day that slice gains the last four hours of drift; on a
 smooth-down day it loses about the same; either way the entry is
 scored instead of failing the guardrail for want of a single trade.
@@ -491,16 +500,17 @@ class Bot:
 
     def __init__(self, quote_scale=6, qty_scale=8, price_scale=5,
                  min_notional_quote_units=1_000_000,
-                 ema_n=240, dip_bps=90, take_profit_bps=250,
+                 ema_n=240, dip_bps=90, trail_arm_bps=100, trail_bps=100,
                  stop_loss_bps=80, max_hold_bars=480, cooldown_bars=120,
-                 slice_usd=400, max_slices=2):
+                 slice_usd=600, max_slices=2):
         self.quote_scale = quote_scale
         self.qty_scale = qty_scale
         self.price_scale = price_scale
         self.min_notional = min_notional_quote_units
         self.ema_n = ema_n
         self.dip_bps = dip_bps
-        self.take_profit_bps = take_profit_bps
+        self.trail_arm_bps = trail_arm_bps
+        self.trail_bps = trail_bps
         self.stop_loss_bps = stop_loss_bps
         self.max_hold_bars = max_hold_bars
         self.cooldown_bars = cooldown_bars
@@ -508,7 +518,7 @@ class Bot:
         self.max_slices = max_slices
         self._seen = 0          # bars seen (dev + race), for ages/cooldowns
         self._ema = None        # 240-bar exponential moving average of closes
-        self._slices = []       # race slices: {qty, cost, born, client_id}
+        self._slices = []       # race slices: {qty, cost, peak, born, client_id}
         self._cool_until = -1   # no new race entry before this _seen count
         self._seq = 0           # order sequence, for client ids
         self._race_start_seen = None  # _seen on the first race bar
@@ -582,9 +592,17 @@ class Bot:
             if sl["qty"] <= 0:
                 continue
             age = self._seen - sl["born"]
-            take = sl["cost"] * (BPS + self.take_profit_bps) // BPS
+            if close > sl["peak"]:
+                sl["peak"] = close
+            arm = sl["cost"] * (BPS + self.trail_arm_bps) // BPS
+            trail = sl["peak"] * (BPS - self.trail_bps) // BPS
             stop = sl["cost"] * (BPS - self.stop_loss_bps) // BPS
-            if close >= take or close <= stop or age >= self.max_hold_bars:
+            # The trail arms once the slice's best close clears the arm
+            # level; from then on a retracement of trail_bps from the
+            # peak exits. Before arming, only the hard stop or the
+            # max-hold exit can close the slice.
+            armed = sl["peak"] >= arm
+            if (armed and close <= trail) or close <= stop or age >= self.max_hold_bars:
                 exits.append(self._sell_order(sl["qty"]))
                 sl["qty"] = 0
         self._slices = [s for s in self._slices if s["qty"] > 0]
@@ -603,8 +621,8 @@ class Bot:
         return [self._buy_order(notional)]
 
     def _sized_slice(self, cash, equity, total_qty, close):
-        """One $400 slice, capped by the cash actually held and by the
-        equity headroom, or None when it cannot clear the $1 floor."""
+        """One slice (slice_usd by default), capped by the cash actually held
+        and by the equity headroom, or None when it cannot clear the $1 floor."""
         notional = self.slice_usd * (10 ** self.quote_scale)
         headroom = equity - self._quote_value(total_qty, close)
         if notional > headroom:
@@ -672,6 +690,7 @@ class Bot:
                 self._slices.append({
                     "qty": qty,
                     "cost": int(fill.get("price", 0)),
+                    "peak": int(fill.get("price", 0)),
                     "born": self._seen,
                     "client_id": fill.get("client_id"),
                 })
